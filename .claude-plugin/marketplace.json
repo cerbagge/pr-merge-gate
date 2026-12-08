@@ -1,0 +1,18 @@
+{
+  "name": "pr-merge-gate-local",
+  "owner": {
+    "name": "cerbagge"
+  },
+  "metadata": {
+    "description": "Local marketplace for pr-merge-gate — merge PRs only after Sonnet review (problems + security, Opus for ambiguous findings) covers the latest commit.",
+    "version": "0.2.0"
+  },
+  "plugins": [
+    {
+      "name": "pr-merge-gate",
+      "source": "./",
+      "description": "Merge a feature-complete PR only after two Sonnet reviewers (problems, security) cover its HEAD commit, with ambiguous findings judged by Opus and no unresolved threads or conflicts.",
+      "category": "workflow"
+    }
+  ]
+}

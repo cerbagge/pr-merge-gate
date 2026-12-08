@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""merge-gate — Sonnet 검증이 끝난 PR 만 머지한다.
+
+판정 기준 (모두 만족해야 머지):
+  1. PR 이 열려 있고 draft 가 아니다
+  2. 지금 HEAD 에 대한 검증 기록이 있다
+       검증(Sonnet 리뷰어 2개 + 애매한 지적은 Opus 판정)은 스킬이 돌리고, 끝나면
+       `merge-gate <PR> --record-review <검증한 커밋>` 으로 PR 에 기록 댓글(HEAD 마커)을 남긴다.
+       새 커밋을 푸시하면 HEAD 가 바뀌어 기록이 무효가 된다 → 다시 검증해야 한다.
+  3. 미해결 리뷰 스레드 0
+  4. 충돌 없음(MERGEABLE) · 머지 상태 CLEAN/HAS_HOOKS · 실패한 체크 없음
+
+종료 코드: 0 머지됨/준비됨(dry-run)/이미 머지됨/기록됨 · 1 막힘(검증 기록 없음 포함) · 2 대기 시간 초과 · 3 오류
+"""
+import argparse
+import json
+import subprocess
+import sys
+import time
+
+MARKER = "merge-gate:sonnet-review="
+
+QUERY = """
+query($owner:String!, $name:String!, $num:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$num) {
+      url state isDraft mergeable mergeStateStatus headRefOid
+      commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+      comments(last:100) { nodes { author { login } createdAt body } }
+      reviewThreads(first:100) { nodes { isResolved path } }
+    }
+  }
+}"""
+
+
+class GateError(Exception):
+    pass
+
+
+def gh(*args, stdin=None):
+    p = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise GateError(f"gh {' '.join(args[:3])} 실패: {p.stderr.strip() or p.stdout.strip()}")
+    return p.stdout
+
+
+def fetch(repo, num):
+    owner, name = repo.split("/", 1)
+    out = gh("api", "graphql", "-f", f"query={QUERY}", "-f", f"owner={owner}",
+             "-f", f"name={name}", "-F", f"num={num}")
+    data = json.loads(out)
+    pr = (data.get("data") or {}).get("repository", {}).get("pullRequest")
+    if not pr:
+        raise GateError(f"PR #{num} 을 찾지 못함: {data.get('errors')}")
+    return pr
+
+
+def review_record(pr):
+    """HEAD 에 대한 검증 기록 댓글 (없으면 None)"""
+    tag = f"<!-- {MARKER}{pr['headRefOid']} -->"
+    found = [c for c in pr["comments"]["nodes"] if tag in c["body"]]
+    return found[-1] if found else None
+
+
+def other_checks(pr):
+    """→ (막힘 사유 목록, 대기 사유 목록)"""
+    blocked, waiting = [], []
+    if pr["state"] != "OPEN":
+        blocked.append(f"PR 상태 {pr['state']}")
+    if pr["isDraft"]:
+        blocked.append("draft PR")
+    open_threads = [t["path"] for t in pr["reviewThreads"]["nodes"] if not t["isResolved"]]
+    if open_threads:
+        blocked.append(f"미해결 리뷰 스레드 {len(open_threads)}개 ({', '.join(sorted(set(open_threads)))})")
+    if pr["mergeable"] == "CONFLICTING":
+        blocked.append("base 와 충돌")
+    elif pr["mergeable"] == "UNKNOWN":
+        waiting.append("GitHub 가 머지 가능 여부 계산 중")
+    if pr["mergeStateStatus"] not in ("CLEAN", "HAS_HOOKS", "UNKNOWN") and pr["mergeable"] != "CONFLICTING":
+        blocked.append(f"머지 상태 {pr['mergeStateStatus']}")
+    rollup = (pr["commits"]["nodes"][0]["commit"].get("statusCheckRollup") or {}).get("state")
+    if rollup in ("FAILURE", "ERROR"):
+        blocked.append(f"체크 실패 ({rollup})")
+    elif rollup in ("PENDING", "EXPECTED"):
+        waiting.append("체크 진행 중")
+    return blocked, waiting
+
+
+def report(pr, record, blocked, waiting):
+    print(f"PR {pr['url']}  HEAD {pr['headRefOid'][:7]}  상태 {pr['state']}")
+    if record:
+        print(f"  ✅ 검증 기록: HEAD {pr['headRefOid'][:7]} ({record['createdAt']})")
+    else:
+        print(f"  ❌ 검증 기록: HEAD {pr['headRefOid'][:7]} 에 대한 기록 없음")
+    for b in blocked:
+        print(f"  ❌ {b}")
+    for w in waiting:
+        print(f"  ⏳ {w}")
+    if not blocked and not waiting:
+        print("  ✅ 스레드·충돌·체크 이상 없음")
+
+
+def record_review(repo, num, sha):
+    """검증 결과(stdin)를 HEAD 마커와 함께 PR 댓글로 남긴다. 검증한 커밋이 지금 HEAD 가 아니면 거부."""
+    pr = fetch(repo, num)
+    head = pr["headRefOid"]
+    if len(sha) < 7 or not head.startswith(sha):
+        raise GateError(f"검증한 커밋 {sha} 이 지금 HEAD {head[:7]} 가 아님 — HEAD 를 다시 검증해야 함")
+    body = sys.stdin.read().strip()
+    if not body:
+        raise GateError("검증 결과 본문(stdin)이 비어 있음")
+    gh("pr", "comment", str(num), "--repo", repo, "--body", f"{body}\n\n<!-- {MARKER}{head} -->")
+    print(f"RESULT: recorded {pr['url']} (HEAD {head[:7]})")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Sonnet 검증이 끝난 PR 만 머지")
+    ap.add_argument("pr", type=int)
+    ap.add_argument("--repo", help="owner/name (기본: 현재 디렉터리의 저장소)")
+    ap.add_argument("--record-review", metavar="SHA",
+                    help="검증한 커밋(7자 이상). 검증 결과를 stdin 으로 받아 PR 에 기록하고 끝낸다")
+    ap.add_argument("--dry-run", action="store_true", help="한 번 판정만 하고 머지 안 함")
+    ap.add_argument("--wait", type=int, default=900, help="체크·머지 가능 여부 대기 최대 초 (기본 900)")
+    ap.add_argument("--poll", type=int, default=30)
+    ap.add_argument("--method", choices=["merge", "squash", "rebase"], default="merge")
+    a = ap.parse_args()
+
+    try:
+        repo = a.repo or json.loads(gh("repo", "view", "--json", "nameWithOwner"))["nameWithOwner"]
+        if a.record_review:
+            return record_review(repo, a.pr, a.record_review)
+        start = time.time()
+        while True:
+            pr = fetch(repo, a.pr)
+            if pr["state"] == "MERGED" and not a.dry_run:
+                print(f"RESULT: already-merged {pr['url']}")
+                return 0
+            record = review_record(pr)
+            blocked, waiting = other_checks(pr)
+            if blocked or not record:
+                report(pr, record, blocked, waiting)
+                print("RESULT: blocked" if blocked else "RESULT: needs-review")
+                return 1
+            if a.dry_run:
+                report(pr, record, blocked, waiting)
+                if waiting:
+                    print("RESULT: waiting")
+                    return 2
+                print("RESULT: ready (dry-run, 머지 안 함)")
+                return 0
+            if not waiting:
+                report(pr, record, blocked, waiting)
+                gh("pr", "merge", str(a.pr), "--repo", repo, f"--{a.method}",
+                   "--match-head-commit", pr["headRefOid"])
+                after = fetch(repo, a.pr)
+                if after["state"] != "MERGED":
+                    raise GateError(f"머지 명령 후 상태가 {after['state']}")
+                print(f"RESULT: merged {pr['url']} (HEAD {pr['headRefOid'][:7]})")
+                return 0
+
+            elapsed = time.time() - start
+            if elapsed >= a.wait:
+                report(pr, record, blocked, waiting)
+                print(f"RESULT: timeout ({a.wait}초 대기)")
+                return 2
+            print(f"  ⏳ {int(elapsed)}초 — {', '.join(waiting)}", flush=True)
+            time.sleep(a.poll)
+    except GateError as e:
+        print(f"RESULT: error — {e}")
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

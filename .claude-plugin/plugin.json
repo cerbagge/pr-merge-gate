@@ -1,0 +1,19 @@
+{
+  "name": "pr-merge-gate",
+  "version": "0.2.0",
+  "description": "PR merge gate. When a PR's feature is judged complete, two Sonnet agents (problem-finding and security) review the latest commit, ambiguous findings go to Opus, and the PR is merged with --match-head-commit only when a review record exists for HEAD with no unresolved threads or conflicts.",
+  "author": {
+    "name": "cerbagge"
+  },
+  "keywords": [
+    "pr",
+    "merge",
+    "sonnet",
+    "code-review",
+    "security-review",
+    "github",
+    "gate"
+  ],
+  "license": "MIT",
+  "repository": "https://github.com/cerbagge/pr-merge-gate"
+}

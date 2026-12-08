@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+# merge-gate 테스트용 가짜 gh. 상태는 $FAKE_STATE(JSON), 호출 기록은 $FAKE_LOG.
+import json, os, sys
+from datetime import datetime, timezone
+st_path, log = os.environ["FAKE_STATE"], os.environ["FAKE_LOG"]
+st = json.load(open(st_path))
+a = sys.argv[1:]
+open(log, "a").write(" ".join(a[:2] + [x for x in a if x.startswith("--match") or x in ("--merge", "--squash")]) + "\n")
+now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if a[:2] == ["repo", "view"]:
+    print(json.dumps({"nameWithOwner": "o/r"}))
+elif a[:2] == ["api", "graphql"]:
+    st["fetches"] += 1
+    # 체크가 끝남: checks_pass_fetch 번째 조회부터 statusCheckRollup 이 SUCCESS
+    if st.get("checks_pass_fetch") and st["fetches"] >= st["checks_pass_fetch"]:
+        st["pr"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {"state": "SUCCESS"}
+        st["checks_pass_fetch"] = None
+    json.dump(st, open(st_path, "w"))
+    print(json.dumps({"data": {"repository": {"pullRequest": st["pr"]}}}))
+elif a[:2] == ["pr", "comment"]:
+    body = a[a.index("--body") + 1]
+    st["pr"]["comments"]["nodes"].append({"author": {"login": "me"}, "createdAt": now, "body": body})
+    json.dump(st, open(st_path, "w"))
+elif a[:2] == ["pr", "merge"]:
+    st["pr"]["state"] = "MERGED"
+    json.dump(st, open(st_path, "w"))
